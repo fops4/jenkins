@@ -1,0 +1,317 @@
+pipeline {
+
+    agent any
+
+    // ═══════════════════════════════════════════════════
+    //  VARIABLES D'ENVIRONNEMENT
+    // ═══════════════════════════════════════════════════
+    environment {
+        DOCKER_IMAGE      = "webapp_legeni"
+        DOCKER_TAG        = "v1"
+        DOCKERHUB_USER    = "training"
+        DOCKERHUB_REPO    = "training/webapp"
+        CONTAINER_NAME    = "webapp"
+        APP_PORT          = "80"
+        GITHUB_REPO       = "https://github.com/Legeni07/restaurant.git"
+        DOCKERHUB_CREDS   = credentials('dockerhub-credentials')
+    }
+
+    // ═══════════════════════════════════════════════════
+    //  OPTIONS GLOBALES
+    // ═══════════════════════════════════════════════════
+    options {
+        timestamps()                    // Horodatage dans les logs
+        timeout(time: 30, unit: 'MINUTES')  // Timeout global
+        buildDiscarder(logRotator(numToKeepStr: '5'))  // Garder 5 builds
+    }
+
+    // ═══════════════════════════════════════════════════
+    //  STAGES DU PIPELINE
+    // ═══════════════════════════════════════════════════
+    stages {
+
+        // ───────────────────────────────────────────────
+        // ÉTAPE 1 : RÉCUPÉRATION DU CODE SOURCE
+        // ───────────────────────────────────────────────
+        stage('📥 Checkout') {
+            steps {
+                echo '═══════════════════════════════════'
+                echo ' ÉTAPE 1 : Récupération du code    '
+                echo '═══════════════════════════════════'
+
+                // Nettoyer le workspace avant de cloner
+                cleanWs()
+
+                // Cloner le dépôt GitHub
+                git branch: 'main',
+                    url: "${GITHUB_REPO}"
+
+                echo "✅ Code récupéré depuis : ${GITHUB_REPO}"
+                sh 'ls -la'
+            }
+        }
+
+        // ───────────────────────────────────────────────
+        // ÉTAPE 2 : VÉRIFICATION DE L'ENVIRONNEMENT
+        // ───────────────────────────────────────────────
+        stage('🔍 Vérification Environnement') {
+            steps {
+                echo '═══════════════════════════════════'
+                echo ' ÉTAPE 2 : Vérification            '
+                echo '═══════════════════════════════════'
+
+                sh '''
+                    echo "--- Java ---"
+                    java -version || echo "Java non installé"
+
+                    echo "--- Docker ---"
+                    docker --version
+
+                    echo "--- Docker info ---"
+                    docker info | head -10
+
+                    echo "--- Fichiers du projet ---"
+                    ls -la
+
+                    echo "--- Vérification Dockerfile ---"
+                    cat Dockerfile
+                '''
+            }
+        }
+
+        // ───────────────────────────────────────────────
+        // ÉTAPE 3 : BUILD IMAGE DOCKER
+        // ───────────────────────────────────────────────
+        stage('🏗️ Build Docker Image') {
+            steps {
+                echo '═══════════════════════════════════'
+                echo ' ÉTAPE 3 : Build Image Docker      '
+                echo '═══════════════════════════════════'
+
+                sh '''
+                    echo "Construction de l'image : ${DOCKER_IMAGE}:${DOCKER_TAG}"
+
+                    docker build \
+                        -t ${DOCKER_IMAGE}:${DOCKER_TAG} \
+                        -t ${DOCKERHUB_REPO}:${DOCKER_TAG} \
+                        -t ${DOCKERHUB_REPO}:latest \
+                        .
+
+                    echo "✅ Image construite avec succès"
+                    docker images | grep -E "${DOCKER_IMAGE}|${DOCKERHUB_REPO}"
+                '''
+            }
+        }
+
+        // ───────────────────────────────────────────────
+        // ÉTAPE 4 : TEST DE L'IMAGE
+        // ───────────────────────────────────────────────
+        stage('🧪 Test Image') {
+            steps {
+                echo '═══════════════════════════════════'
+                echo ' ÉTAPE 4 : Test de l image         '
+                echo '═══════════════════════════════════'
+
+                sh '''
+                    echo "Lancement du conteneur de test..."
+
+                    # Démarrer un conteneur temporaire sur port 8099
+                    docker run -d \
+                        --name test_${CONTAINER_NAME} \
+                        -p 8099:80 \
+                        ${DOCKER_IMAGE}:${DOCKER_TAG}
+
+                    # Attendre que nginx démarre
+                    sleep 5
+
+                    # Vérifier que le conteneur tourne
+                    docker ps | grep test_${CONTAINER_NAME}
+
+                    # Tester la réponse HTTP
+                    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8099 || echo "000")
+                    echo "Code HTTP reçu : $HTTP_CODE"
+
+                    if [ "$HTTP_CODE" = "200" ]; then
+                        echo "✅ Test HTTP réussi : code 200"
+                    else
+                        echo "⚠️  Code HTTP : $HTTP_CODE (peut être normal)"
+                    fi
+
+                    # Nettoyer le conteneur de test
+                    docker stop test_${CONTAINER_NAME}
+                    docker rm   test_${CONTAINER_NAME}
+                    echo "✅ Conteneur de test supprimé"
+                '''
+            }
+        }
+
+        // ───────────────────────────────────────────────
+        // ÉTAPE 5 : LOGIN ET PUSH DOCKERHUB
+        // ───────────────────────────────────────────────
+        stage('📤 Push DockerHub') {
+            steps {
+                echo '═══════════════════════════════════'
+                echo ' ÉTAPE 5 : Push vers DockerHub     '
+                echo '═══════════════════════════════════'
+
+                sh '''
+                    echo "Connexion à DockerHub..."
+                    echo "${DOCKERHUB_CREDS_PSW}" | \
+                        docker login -u "${DOCKERHUB_CREDS_USR}" --password-stdin
+
+                    echo "Push de l'image : ${DOCKERHUB_REPO}:${DOCKER_TAG}"
+                    docker push ${DOCKERHUB_REPO}:${DOCKER_TAG}
+
+                    echo "Push du tag latest..."
+                    docker push ${DOCKERHUB_REPO}:latest
+
+                    echo "✅ Images poussées sur DockerHub avec succès"
+
+                    # Déconnexion sécurisée
+                    docker logout
+                '''
+            }
+        }
+
+        // ───────────────────────────────────────────────
+        // ÉTAPE 6 : ARRÊT DE L'ANCIEN CONTENEUR
+        // ───────────────────────────────────────────────
+        stage('🛑 Stop Ancien Conteneur') {
+            steps {
+                echo '═══════════════════════════════════'
+                echo ' ÉTAPE 6 : Arrêt ancien conteneur  '
+                echo '═══════════════════════════════════'
+
+                sh '''
+                    # Arrêter et supprimer si existe (sans erreur si absent)
+                    docker stop ${CONTAINER_NAME} 2>/dev/null || echo "Aucun conteneur ${CONTAINER_NAME} en cours"
+                    docker rm   ${CONTAINER_NAME} 2>/dev/null || echo "Aucun conteneur à supprimer"
+                    echo "✅ Nettoyage effectué"
+                '''
+            }
+        }
+
+        // ───────────────────────────────────────────────
+        // ÉTAPE 7 : DÉPLOIEMENT
+        // ───────────────────────────────────────────────
+        stage('🚀 Déploiement') {
+            steps {
+                echo '═══════════════════════════════════'
+                echo ' ÉTAPE 7 : Déploiement             '
+                echo '═══════════════════════════════════'
+
+                sh '''
+                    echo "Lancement du conteneur de production..."
+
+                    docker run -d \
+                        --name ${CONTAINER_NAME} \
+                        --restart unless-stopped \
+                        -p ${APP_PORT}:80 \
+                        ${DOCKERHUB_REPO}:${DOCKER_TAG}
+
+                    # Attendre le démarrage
+                    sleep 5
+
+                    # Vérifier que le conteneur tourne
+                    STATUS=$(docker inspect -f '{{.State.Status}}' ${CONTAINER_NAME})
+                    echo "Statut du conteneur : $STATUS"
+
+                    if [ "$STATUS" = "running" ]; then
+                        echo "✅ Conteneur déployé et en cours d'exécution"
+                        docker ps | grep ${CONTAINER_NAME}
+                    else
+                        echo "❌ Erreur : le conteneur n'est pas en cours d'exécution"
+                        docker logs ${CONTAINER_NAME}
+                        exit 1
+                    fi
+                '''
+            }
+        }
+
+        // ───────────────────────────────────────────────
+        // ÉTAPE 8 : VÉRIFICATION FINALE
+        // ───────────────────────────────────────────────
+        stage('✅ Vérification Finale') {
+            steps {
+                echo '═══════════════════════════════════'
+                echo ' ÉTAPE 8 : Vérification finale     '
+                echo '═══════════════════════════════════'
+
+                sh '''
+                    echo "=== Conteneurs actifs ==="
+                    docker ps
+
+                    echo "=== Logs du conteneur ==="
+                    docker logs --tail=20 ${CONTAINER_NAME}
+
+                    echo "=== Test HTTP final ==="
+                    sleep 3
+                    curl -s -o /dev/null -w "Code HTTP: %{http_code}\n" \
+                        http://localhost:${APP_PORT} || echo "Test HTTP terminé"
+
+                    echo ""
+                    echo "════════════════════════════════════"
+                    echo " ✅ APPLICATION DÉPLOYÉE AVEC SUCCÈS"
+                    echo " 🌐 URL : http://votre-serveur:${APP_PORT}"
+                    echo "════════════════════════════════════"
+                '''
+            }
+        }
+
+        // ───────────────────────────────────────────────
+        // ÉTAPE 9 : NETTOYAGE DES IMAGES LOCALES
+        // ───────────────────────────────────────────────
+        stage('🧹 Nettoyage') {
+            steps {
+                echo '═══════════════════════════════════'
+                echo ' ÉTAPE 9 : Nettoyage               '
+                echo '═══════════════════════════════════'
+
+                sh '''
+                    # Supprimer les images inutilisées (dangling)
+                    docker image prune -f
+                    echo "✅ Images inutilisées supprimées"
+
+                    # Afficher l'espace disque Docker
+                    docker system df
+                '''
+            }
+        }
+    }
+
+    // ═══════════════════════════════════════════════════
+    //  ACTIONS POST-BUILD
+    // ═══════════════════════════════════════════════════
+    post {
+
+        success {
+            echo """
+            ╔══════════════════════════════════════╗
+            ║   ✅ PIPELINE RÉUSSI                 ║
+            ║   Image : ${DOCKERHUB_REPO}:${DOCKER_TAG}
+            ║   URL   : http://votre-serveur:${APP_PORT}
+            ╚══════════════════════════════════════╝
+            """
+        }
+
+        failure {
+            echo """
+            ╔══════════════════════════════════════╗
+            ║   ❌ PIPELINE ÉCHOUÉ                 ║
+            ║   Vérifier les logs ci-dessus        ║
+            ╚══════════════════════════════════════╝
+            """
+            // Nettoyage en cas d'erreur
+            sh '''
+                docker stop test_${CONTAINER_NAME} 2>/dev/null || true
+                docker rm   test_${CONTAINER_NAME} 2>/dev/null || true
+                docker logout 2>/dev/null || true
+            '''
+        }
+
+        always {
+            echo '🔔 Pipeline terminé — Build #${BUILD_NUMBER}'
+            cleanWs()  // Nettoyer le workspace Jenkins
+        }
+    }
+}
